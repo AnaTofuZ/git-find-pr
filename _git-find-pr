@@ -1,0 +1,23 @@
+#compdef git-find-pr
+
+_git-find-pr() {
+    local -a opts
+    opts=(
+        '(-c --commit)'{-c,--commit}'[Specify commit hash directly]:commit hash:_git_commits'
+        '(-w --web)'{-w,--web}'[Open the found PR(s) in browser]'
+        '(-a --all)'{-a,--all}'[Include merge commits in the log]'
+        '(-h --help)'{-h,--help}'[Show help]'
+    )
+
+    _arguments -s \
+        $opts \
+        '*:file or directory:_files'
+}
+
+_git_commits() {
+    local -a commits
+    commits=(${(f)"$(git log --oneline --no-merges -50 2>/dev/null | sed 's/ /[/' | sed 's/$$/]/')"})
+    _describe 'commit' commits
+}
+
+_git-find-pr "$@"

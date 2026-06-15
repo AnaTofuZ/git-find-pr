@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# git-find-pr: Find GitHub PRs associated with a git commit
+set -euo pipefail
+
+PROG=$(basename "$0")
+
+usage() {
+    cat <<EOF
+Usage:
+  $PROG [options] [file...]       Browse git log and find the associated GitHub PR
+  $PROG -c <hash> [options]       Find PR for a specific commit hash
+
+Options:
+  -c, --commit <hash>   Specify commit hash directly (skip interactive selection)
+  -w, --web             Open the found PR(s) in browser
+  -a, --all             Include merge commits in the log (default: --no-merges)
+  -h, --help            Show this help
+
+Examples:
+  $PROG                        Browse all commits interactively
+  $PROG src/main.go            Browse commits that touched a specific file
+  $PROG src/ lib/              Browse commits that touched multiple paths
+  $PROG -c abc1234             Find PR for commit abc1234
+  $PROG -c abc1234 -w          Find PR and open it in browser
+EOF
+    exit 0
+}
+
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+require_cmd() {
+    command -v "$1" &>/dev/null || die "'$1' command not found. Please install it."
+}
+
+find_pr_for_commit() {
+    local sha="$1"
+    local open_web="${2:-false}"
+
+    local full_sha
+    full_sha=$(git rev-parse "$sha" 2>/dev/null) \
+        || die "Invalid commit hash: $sha"
+
+    local repo
+    repo=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null) \
+        || die "Not in a GitHub repository or 'gh' is not authenticated."
+
+    local short_sha="${full_sha:0:8}"
+    echo "Searching PRs for commit $short_sha in $repo ..."
+
+    local prs
+    prs=$(gh api "repos/$repo/commits/$full_sha/pulls" 2>/dev/null) \
+        || die "Failed to fetch PRs from GitHub API"
+
+    local count
+    count=$(echo "$prs" | jq 'length')
+
+    if [ "$count" -eq 0 ]; then
+        echo "No pull requests found for commit $short_sha"
+        echo ""
+        git show --stat --no-patch "$full_sha"
+        return
+    fi
+
+    echo ""
+    echo "$prs" | jq -r '.[] | "PR #\(.number): \(.title)\n  State : \(.state | ascii_upcase)\n  Author: \(.user.login)\n  URL   : \(.html_url)\n"'
+
+    if [ "$open_web" = "true" ]; then
+        local urls
+        urls=$(echo "$prs" | jq -r '.[].html_url')
+        while IFS= read -r url; do
+            echo "Opening $url ..."
+            open "$url" 2>/dev/null || xdg-open "$url" 2>/dev/null || echo "  (Could not open browser automatically)"
+        done <<< "$urls"
+    fi
+}
+
+browse_and_find_pr() {
+    local open_web="$1"
+    local include_merges="$2"
+    shift 2
+    local files=("$@")
+
+    require_cmd fzf
+
+    local git_log_args=(
+        "log"
+        "--color=always"
+        "--format=%C(yellow)%h%Creset %C(cyan)%ad%Creset %s %C(dim)(%an)%Creset"
+        "--date=short"
+    )
+
+    [ "$include_merges" = "false" ] && git_log_args+=("--no-merges")
+
+    if [ "${#files[@]}" -gt 0 ]; then
+        git_log_args+=("--" "${files[@]}")
+    fi
+
+    local selected
+    selected=$(git "${git_log_args[@]}" | fzf \
+        --ansi \
+        --no-sort \
+        --layout=reverse \
+        --preview 'git show --color=always --stat --patch {1}' \
+        --preview-window 'right:60%:wrap' \
+        --header 'Select a commit (Enter: show PR / Ctrl-C: cancel) | preview: diff') \
+        || { echo "Cancelled."; exit 0; }
+
+    [ -z "$selected" ] && exit 0
+
+    local sha
+    sha=$(echo "$selected" | awk '{print $1}')
+    find_pr_for_commit "$sha" "$open_web"
+}
+
+# ---------- parse arguments ----------
+COMMIT=""
+OPEN_WEB="false"
+INCLUDE_MERGES="false"
+FILES=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -c|--commit)
+            [ -z "${2:-}" ] && die "Option $1 requires an argument"
+            COMMIT="$2"
+            shift 2
+            ;;
+        -w|--web)
+            OPEN_WEB="true"
+            shift
+            ;;
+        -a|--all)
+            INCLUDE_MERGES="true"
+            shift
+            ;;
+        -h|--help)
+            usage
+            ;;
+        --)
+            shift
+            FILES+=("$@")
+            break
+            ;;
+        -*)
+            die "Unknown option: $1"
+            ;;
+        *)
+            FILES+=("$1")
+            shift
+            ;;
+    esac
+done
+
+# ---------- preflight ----------
+require_cmd git
+require_cmd gh
+require_cmd jq
+
+# ---------- dispatch ----------
+if [ -n "$COMMIT" ]; then
+    find_pr_for_commit "$COMMIT" "$OPEN_WEB"
+else
+    browse_and_find_pr "$OPEN_WEB" "$INCLUDE_MERGES" "${FILES[@]}"
+fi
